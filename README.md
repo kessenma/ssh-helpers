@@ -39,7 +39,7 @@ To update later: `git -C ~/ws/ssh-helpers pull`
 | `add-ssh-ip <provider> <app> <ip>` | Add a config entry for a key you already have |
 | `copy-ssh [keyname]` | Copy a public key to the clipboard |
 | `list-servers` | List saved servers, plus keys that have no config entry yet |
-| `remove-server` | Remove a server from `~/.ssh/config` (backed up to `config.bak`), and optionally delete its key |
+| `remove-server [alias]` | Remove a server from this Mac: its `~/.ssh/config` entry (backed up to `config.bak`), its stored host key, and optionally its key file (see below) |
 | `repair-server [alias]` | Find out why a saved server won't connect, and fix it (see below) |
 | `server-report [--no-open] [alias...]` | Check every saved server and open a page showing what runs where (see below) |
 | `fix-hostkey [alias-or-ip]` | Forget a server's stored host key (see below) |
@@ -55,7 +55,7 @@ Hosts for GitHub, GitLab and Bitbucket are left out of the server lists.
 - services someone installed with systemd (unit files in `/etc/systemd/system`)
 - servers it couldn't reach, with the reason
 
-Each server is a card you can collapse; the page remembers which ones you collapsed. A web page opened from a file can't run commands on your Mac (no web page can), so the buttons copy the command to run instead: **Copy repair command** on an unreachable server, **Copy refresh command** at the top. **Open in Terminal** uses an `ssh://` link, which macOS opens in Terminal.
+Each server is a card you can collapse; the page remembers which ones you collapsed. A web page opened from a file can't run commands on your Mac (no web page can), so the buttons copy the command to run instead: **Copy repair command** on an unreachable server, **Copy remove command** on every server, **Copy refresh command** at the top. **Open in Terminal** uses an `ssh://` link, which macOS opens in Terminal.
 
 What it does on each server, read-only: reads `/proc` (or `sysctl` on a Mac), runs `df`, `docker ps` and `docker stats`, and lists systemd services. It connects with `BatchMode=yes`, so it never stops to ask for anything. A key with a passphrase has to be loaded in ssh-agent first (`repair-server` offers to do that). Docker needs root or the `docker` group; otherwise it tries `sudo -n`.
 
@@ -77,6 +77,12 @@ The page contains your servers' IPs, so it's saved outside this repo: `~/.cache/
 After each fix it tests the connection again. It asks before every change, tests a different key before saving it, and only edits `~/.ssh/config` once something works (the old file is kept as `~/.ssh/config.bak`).
 
 For a server that was never saved (you only have its IP), use `connect-new <ip>` instead.
+
+## Removing a server
+
+`remove-server` is for a server you no longer use. It removes the server from this Mac only: its `~/.ssh/config` entry and its stored host key. The server itself keeps running, and most providers keep billing for it even when it's powered off, until you delete it in their dashboard.
+
+It offers to delete the server's key file too, but not when another entry in `~/.ssh/config` uses the same key, and never for ssh's default keys (`~/.ssh/id_ed25519`, `id_rsa`, …), which ssh tries for any server without its own key. Deleting a shared key would lock you out of the other servers.
 
 ## Naming convention
 

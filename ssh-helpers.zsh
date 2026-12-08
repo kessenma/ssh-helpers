@@ -334,50 +334,70 @@ list-servers() {
   done
 }
 
-# Remove a server: delete its Host block from config (and optionally its key)
+# Remove a server from this Mac: its Host block in ~/.ssh/config (backup: config.bak),
+# its stored host key, and optionally its key file, but only when nothing else uses that key.
+# The server itself is untouched; delete it in your provider's dashboard.
+# Usage: remove-server [alias]
 remove-server() {
-  local hosts host
-  hosts=$(_ssh-hosts)
-  if [[ -z "$hosts" ]]; then
-    echo "No servers found in ~/.ssh/config"
+  local host="$1" hosts key ip new
+  local -a others same_ip
+  if [[ -z "$host" ]]; then
+    hosts=$(_ssh-hosts)
+    [[ -z "$hosts" ]] && { echo "No servers found in ~/.ssh/config"; return 1; }
+    host=$(print -r -- "$hosts" | fzf --prompt="Remove which server? " --height=10)
+    [[ -z "$host" ]] && { echo "Cancelled"; return 1; }
+  elif ! _ssh-hosts | grep -qxF -- "$host"; then
+    echo "'$host' isn't in ~/.ssh/config"
     return 1
   fi
 
-  host=$(echo "$hosts" | fzf --prompt="Remove which server? " --height=10)
-  [[ -z "$host" ]] && { echo "Cancelled"; return 1; }
-
-  # Find the key this host uses (expand a leading ~)
-  local key
-  key=$(awk -v t="$host" '$1=="Host"{b=($2==t)} b && $1=="IdentityFile"{print $2; exit}' ~/.ssh/config)
-  key="${key/#\~/$HOME}"
+  key=$(_ssh-config-get "$host" IdentityFile); key="${key/#\~/$HOME}"
+  ip=$(_ssh-config-get "$host" HostName)
+  # Other entries using the same key file, or pointing at the same address
+  others=(${(f)"$(_ssh-config-users IdentityFile "$key" "$host")"})
+  same_ip=(${(f)"$(_ssh-config-users HostName "$ip" "$host")"})
 
   echo ""
-  echo "About to remove:"
-  echo "  Host:  $host"
-  [[ -n "$key" ]] && echo "  Key:   $key"
+  echo "About to remove from this Mac:"
+  echo "  Host:  $host${ip:+ ($ip)}"
+  [[ -n "$key" ]] && echo "  Key:   ${key/#$HOME/~}"
   echo ""
-  echo -n "Remove '$host' from ~/.ssh/config? [y/N]: "
-  read confirm
-  if [[ "$confirm" != [yY]* ]]; then
-    echo "Cancelled"
-    return 1
+  echo "The server itself isn't touched. To stop paying for it, delete it in your provider's dashboard."
+  _ask "Remove '$host' from ~/.ssh/config?" || { echo "Cancelled"; return 1; }
+
+  new=$(awk -v t="$host" 'tolower($1) == "host" { skip = ($2 == t) } !skip' ~/.ssh/config) || return 1
+  cp ~/.ssh/config ~/.ssh/config.bak || return 1
+  print -r -- "$new" > ~/.ssh/config || return 1     # rewrite in place: keeps the file's mode
+  echo "Removed '$host' from ~/.ssh/config (backup: ~/.ssh/config.bak)"
+
+  # Forget its host key, unless another entry still points at the same address
+  if [[ -n "$ip" ]] && (( ! ${#same_ip} )); then
+    ssh-keygen -R "$ip" >/dev/null 2>&1
+    ssh-keygen -R "$host" >/dev/null 2>&1
+    echo "Forgot the stored host key for $ip"
   fi
 
-  cp ~/.ssh/config ~/.ssh/config.bak
-  awk -v t="$host" '$1=="Host"{skip=($2==t)} !skip' ~/.ssh/config > ~/.ssh/config.tmp \
-    && mv ~/.ssh/config.tmp ~/.ssh/config
-  echo "Removed '$host' from config (backup: ~/.ssh/config.bak)"
-
+  # Never offer to delete a key that something else still needs
   if [[ -n "$key" && -f "$key" ]]; then
-    echo -n "Also delete key files ${key} and ${key}.pub? [y/N]: "
-    read delkey
-    if [[ "$delkey" == [yY]* ]]; then
-      rm -f "$key" "${key}.pub"
-      echo "Deleted key files"
+    if (( ${#others} )); then
+      echo "Kept ${key/#$HOME/~}: ${(j:, :)others} still $( (( ${#others} > 1 )) && echo use || echo uses ) it."
+    elif [[ ${key:t} == id_(rsa|dsa|ecdsa|ecdsa_sk|ed25519|ed25519_sk) ]]; then
+      echo "Kept ${key/#$HOME/~}: it's a default key, which ssh tries for any server without its own key."
+    elif _ask "Also delete ${key/#$HOME/~} and its .pub? Nothing else in ~/.ssh/config uses it."; then
+      rm -f "$key" "${key}.pub" && echo "Deleted the key files."
     else
-      echo "Kept key files"
+      echo "Kept the key files."
     fi
   fi
+}
+
+# Host entries other than <except> whose <Key> is <value> (a leading ~ counts as $HOME)
+# Usage: _ssh-config-users <Key> <value> <except>
+_ssh-config-users() {
+  [[ -z "$2" ]] && return 0
+  awk -v k="${(L)1}" -v want="$2" -v except="$3" -v home="$HOME" '
+    tolower($1) == "host" { h = $2 }
+    tolower($1) == k { v = $2; sub(/^~/, home, v); if (v == want && h != except) print h }' ~/.ssh/config 2>/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -735,6 +755,7 @@ _report-html() {
   local -i used pct cores mem_total=0 mem_free=0 n_up=0 n_run=0 n_stop=0 total_run=0
   local -a f rows sections ctrs sorted svcs down match mbegin mend
   local -A info grp_of gmem gcount
+  local remove_tip="it takes the server out of ~/.ssh/config on this Mac. The server itself keeps running (and billing) until you delete it in your provider's dashboard."
 
   for h in "$@"; do
     _report-esc "$h"; alias=$REPLY
@@ -758,7 +779,8 @@ _report-html() {
 <summary><span class=\"title\"><b>$alias</b><span class=\"sub\">$host_ip</span></span><span class=\"badges\"><span class=\"badge crit\">unreachable</span></span></summary>
 <div class=\"panel\"><p class=\"down\">$errline</p>${hint:+<p class=\"sub\">$hint</p>}
 <div class=\"actions\"><button class=\"primary\" data-copy=\"repair-server $alias\">Copy repair command</button>
-<span class=\"sub\">Paste it in a terminal. It finds the problem and asks before changing anything.</span></div></div></details>")
+<button class=\"danger push\" data-copy=\"remove-server $alias\" title=\"$remove_tip\">Copy remove command</button></div>
+<p class=\"sub\">Paste a command in your terminal; both ask before changing anything. <b>Repair</b> finds out why it won't connect. <b>Remove</b> is for a server you no longer use: $remove_tip</p></div></details>")
       continue
     fi
 
@@ -865,7 +887,8 @@ _report-html() {
     # The server's card: collapsible, with actions, project chips and containers
     section="<details class=\"card server\" id=\"h-$alias\" open>
 <summary><span class=\"title\"><b>$alias</b><span class=\"sub\">$machine</span></span><span class=\"badges\">$badges</span></summary>
-<div class=\"panel\"><div class=\"actions\"><a class=\"btn\" href=\"ssh://$alias\">Open in Terminal</a><button data-copy=\"ssh $alias\">Copy ssh command</button></div>"
+<div class=\"panel\"><div class=\"actions\"><a class=\"btn\" href=\"ssh://$alias\">Open in Terminal</a><button data-copy=\"ssh $alias\">Copy ssh command</button>
+<button class=\"danger push\" data-copy=\"remove-server $alias\" title=\"$remove_tip\">Copy remove command</button></div>"
     [[ -n $chips ]] && section+="<div class=\"chips\">$chips</div>"
     if [[ -n $body ]]; then
       section+="<table><thead><tr><th>App</th><th>Project</th><th>Status</th><th class=\"num\">Memory</th><th class=\"num\">CPU</th><th>Image</th></tr></thead><tbody>$body</tbody></table>"
@@ -927,6 +950,9 @@ button, .btn { font:inherit; font-size:13px; padding:5px 12px; border-radius:7px
   background:var(--card); color:var(--fg); cursor:pointer; }
 button:hover, .btn:hover { border-color:var(--muted); }
 button.primary { background:var(--fg); color:var(--bg); border-color:var(--fg); }
+button.danger { color:var(--crit); border-color:color-mix(in srgb, var(--crit) 35%, var(--line)); }
+button.danger:hover { border-color:var(--crit); }
+.actions .push { margin-left:auto; }
 table { width:100%; border-collapse:collapse; }
 th { text-align:left; font-weight:600; color:var(--muted); font-size:12px; padding:6px 10px; border-bottom:1px solid var(--line); white-space:nowrap; }
 td { padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
